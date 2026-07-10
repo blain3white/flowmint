@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -1054,4 +1055,88 @@ test("runtime: map phase records observed readSet of its over-source (M3)", asyn
 	assert.ok(m.reads, "map recorded an observed readSet");
 	assert.ok(m.reads!.some((r) => r.stepId === "list"), "map recorded it read `list`");
 	assert.equal(m.reads!.find((r) => r.stepId === "list")?.version, state.phases.list.inputHash);
+});
+
+test("runtime: cwd {args.*} interpolation resolves to the arg value", async () => {
+	const def: Taskflow = {
+		name: "cwd-args",
+		args: { repo_dir: { default: "./my-repo" } },
+		phases: [
+			{ id: "p", type: "agent", agent: "a", task: "work", cwd: "{args.repo_dir}", final: true },
+		],
+	};
+	const cwds: string[] = [];
+	const runner: RuntimeDeps["runTask"] = async (cwd, _agents, agentName, task, _o) => {
+		cwds.push(cwd);
+		return { agent: agentName, task, exitCode: 0, output: "ok", stderr: "", usage: { ...emptyUsage(), output: 5 }, stopReason: "end" };
+	};
+	const state = mkState(def, { repo_dir: "./my-repo" });
+	const res = await executeTaskflow(state, { ...baseDeps(runner) });
+	assert.equal(res.ok, true);
+	assert.equal(cwds[0], "./my-repo", "cwd was interpolated from {args.repo_dir}");
+});
+
+test("runtime: cwd {steps.*} interpolation resolves to the upstream output", async () => {
+	const def: Taskflow = {
+		name: "cwd-steps",
+		phases: [
+			{ id: "resolve", type: "agent", agent: "a", task: "resolve", output: "json" },
+			{ id: "work", type: "agent", agent: "a", task: "work", cwd: "{steps.resolve.json.dir}", dependsOn: ["resolve"], final: true },
+		],
+	};
+	const cwds: string[] = [];
+	const runner: RuntimeDeps["runTask"] = async (cwd, _agents, agentName, task, _o) => {
+		cwds.push(cwd);
+		const output = task === "resolve" ? '{"dir":"./resolved-repo"}' : "ok";
+		return { agent: agentName, task, exitCode: 0, output, stderr: "", usage: { ...emptyUsage(), output: 5 }, stopReason: "end" };
+	};
+	const state = mkState(def);
+	const res = await executeTaskflow(state, { ...baseDeps(runner) });
+	assert.equal(res.ok, true);
+	assert.equal(cwds[1], "./resolved-repo", "cwd was interpolated from {steps.resolve.json.dir}");
+});
+
+test("runtime: cwd with unresolved placeholder falls back to run cwd", async () => {
+	const def: Taskflow = {
+		name: "cwd-unresolved",
+		phases: [
+			{ id: "p", type: "agent", agent: "a", task: "work", cwd: "{args.nonexistent}", final: true },
+		],
+	};
+	const cwds: string[] = [];
+	const runner: RuntimeDeps["runTask"] = async (cwd, _agents, agentName, task, _o) => {
+		cwds.push(cwd);
+		return { agent: agentName, task, exitCode: 0, output: "ok", stderr: "", usage: { ...emptyUsage(), output: 5 }, stopReason: "end" };
+	};
+	const state = mkState(def);
+	const res = await executeTaskflow(state, { ...baseDeps(runner) });
+	assert.equal(res.ok, true);
+	assert.equal(cwds[0], "/tmp", "unresolved cwd placeholder fell back to run cwd");
+});
+
+test("runtime: cwd workspace keywords still work (not interpolated)", async () => {
+	const def: Taskflow = {
+		name: "cwd-keyword",
+		phases: [
+			{ id: "p", type: "agent", agent: "a", task: "work", cwd: "worktree", final: true },
+		],
+	};
+	// worktree needs a git repo; just verify it doesn't crash and resolves
+	// to a real directory (not the literal string "worktree").
+	const cwds: string[] = [];
+	const runner: RuntimeDeps["runTask"] = async (cwd, _agents, agentName, task, _o) => {
+		cwds.push(cwd);
+		return { agent: agentName, task, exitCode: 0, output: "ok", stderr: "", usage: { ...emptyUsage(), output: 5 }, stopReason: "end" };
+	};
+	// Use a temp git repo as the run cwd so worktree allocation can succeed.
+	const tmpGitRepo = execSync("mktemp -d").toString().trim();
+	execSync(`git init -q ${tmpGitRepo} && git -C ${tmpGitRepo} config user.email t@t && git -C ${tmpGitRepo} config user.name t && touch ${tmpGitRepo}/f && git -C ${tmpGitRepo} add . && git -C ${tmpGitRepo} commit -qm init`);
+	const state = mkState(def);
+	state.cwd = tmpGitRepo;
+	const res = await executeTaskflow(state, { ...baseDeps(runner), cwd: tmpGitRepo });
+	assert.equal(res.ok, true);
+	assert.notEqual(cwds[0], "worktree", "worktree keyword was resolved to a real dir");
+	assert.ok(cwds[0] !== "worktree" && cwds[0].length > 0, "cwd is a real directory path");
+	// Cleanup
+	try { execSync(`rm -rf ${tmpGitRepo}`); } catch { /* best-effort */ }
 });

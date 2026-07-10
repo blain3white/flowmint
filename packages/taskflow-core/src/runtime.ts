@@ -599,11 +599,35 @@ interface SpawnedResult {
  * workspace override (`_cwdOverride`, set by the executePhase wrapper for
  * isolated `temp`/`dedicated`/`worktree` cwds) and never passes a reserved
  * keyword through to a runner (keywords are resolved upstream into a real dir).
+ *
+ * `phase.cwd` supports `{args.*}` / `{steps.*}` interpolation — resolved
+ * against the same `InterpolationContext` as task/when/etc. Workspace keywords
+ * (temp/dedicated/worktree) are never interpolated (they are handled by the
+ * executePhase wrapper before this function is reached). If a placeholder
+ * cannot be resolved, the phase falls back to the run cwd (`deps.cwd`) rather
+ * than spawning in a directory whose name still contains `{...}`.
+ *
  * Single source of truth — do not inline this formula (divergence here caused
  * two isolation-leak bugs in the 0.0.23 review).
  */
-function resolveEffCwd(deps: RuntimeDeps, phase: Phase): string {
-	return deps._cwdOverride ?? (isWorkspaceKeyword(phase.cwd) ? deps.cwd : phase.cwd ?? deps.cwd);
+function resolveEffCwd(deps: RuntimeDeps, phase: Phase, ctx?: InterpolationContext): string {
+	// 1. Workspace isolation override (temp/dedicated/worktree) — always wins.
+	if (deps._cwdOverride) return deps._cwdOverride;
+	// 2. Workspace keywords are resolved upstream; never reach here.
+	if (isWorkspaceKeyword(phase.cwd)) return deps.cwd;
+	// 3. Literal or interpolated path.
+	if (typeof phase.cwd === "string" && phase.cwd) {
+		if (ctx) {
+			const { text, missing } = interpolate(phase.cwd, ctx);
+			if (missing.length === 0) return text || deps.cwd;
+			// Unresolved placeholders — fall back to run cwd rather than
+			// spawning in a directory whose name still contains `{...}`.
+			return deps.cwd;
+		}
+		return phase.cwd;
+	}
+	// 4. No cwd specified — inherit the run cwd.
+	return deps.cwd;
 }
 
 async function runInlineSubflow(
@@ -859,12 +883,6 @@ async function executePhaseInner(
 	const concurrency = phase.concurrency ?? state.def.concurrency ?? 8;
 	const previousOutput = lastCompletedOutput(state, phase);
 	const run = deps.runTask ?? noRunnerInjected;
-	// Effective working directory for THIS phase's execution. When an isolated
-	// workspace was allocated (worktree isolation), `_cwdOverride` is its dir and
-	// takes precedence; otherwise a literal `phase.cwd` (non-keyword) or the run
-	// cwd is used. Keyword cwds are never passed to a runner (they're resolved
-	// upstream in the executePhase wrapper).
-	const effCwd = resolveEffCwd(deps, phase);
 
 	// Shared Context Tree opt-in (per-phase or flow-wide). When on, the subagent
 	// gets ctx_* tools backed by a per-run blackboard directory. nodeId is
@@ -883,17 +901,26 @@ async function executePhaseInner(
 	const nodeIdFor = (suffix?: string): string =>
 		`${phase.id}${suffix ? `-${suffix}` : ""}`.replace(/[^A-Za-z0-9._-]+/g, "_");
 
-	// Resolve context pre-read files once, before any type branching.
-	// The content is prepended to every task so the subagent never spends
-	// turns on file exploration for files the flow author already knows.
+	// Build the interpolation context early — cwd may contain {args.*} or
+	// {steps.*} placeholders that need resolving before we compute effCwd.
 	// M3 observed-readSet: collect every upstream ref this phase resolves, so we
 	// can record what its result ACTUALLY depended on (not just its declared
-	// dependsOn). Shared by every interpolation in this phase (task / when / …).
+	// dependsOn). Shared by every interpolation in this phase (task / when / cwd / …).
 	const readRefs: string[] = [];
 	const onRead = (ref: string): void => {
 		readRefs.push(ref);
 	};
 	const ctx = buildInterpolationContext(state, previousOutput, undefined, onRead);
+
+	// Effective working directory for THIS phase's execution. When an isolated
+	// workspace was allocated (worktree isolation), `_cwdOverride` is its dir and
+	// takes precedence; otherwise a literal `phase.cwd` (non-keyword) or the run
+	// cwd is used. Keyword cwds are never passed to a runner (they're resolved
+	// upstream in the executePhase wrapper).
+	// `phase.cwd` supports {args.*} / {steps.*} interpolation — resolved here
+	// against the same context as task/when/etc. Workspace keywords
+	// (temp/dedicated/worktree) are never interpolated (they start with no placeholder).
+	const effCwd = resolveEffCwd(deps, phase, ctx);
 
 	// M3 observed-readSet: when conditions are part of the phase's real
 	// dependencies. Evaluate them inside executePhaseInner so every upstream

@@ -71,20 +71,22 @@ test("validateTaskflow: new phase types and fields", () => {
 	);
 });
 
-test("validateTaskflow: cwd must be a literal path or workspace keyword (no interpolation)", () => {
+test("validateTaskflow: cwd accepts interpolation placeholders ({args.*} / {steps.*})", () => {
 	const withArgs = validateTaskflow({
 		name: "x",
+		args: { repo_dir: { default: "./repo" } },
 		phases: [{ id: "p", type: "agent", task: "t", cwd: "{args.repo_dir}" }],
 	});
-	assert.equal(withArgs.ok, false);
-	assert.match(withArgs.errors.join("\n"), /cwd.*does not support interpolation placeholders/i);
+	assert.equal(withArgs.ok, true);
 
 	const withSteps = validateTaskflow({
 		name: "x",
-		phases: [{ id: "p", type: "agent", task: "t", cwd: "{steps.plan.output}" }],
+		phases: [
+			{ id: "plan", type: "agent", task: "t", output: "json" },
+			{ id: "p", type: "agent", task: "t", cwd: "{steps.plan.json.dir}", dependsOn: ["plan"] },
+		],
 	});
-	assert.equal(withSteps.ok, false);
-	assert.match(withSteps.errors.join("\n"), /cwd.*does not support interpolation placeholders/i);
+	assert.equal(withSteps.ok, true);
 
 	assert.equal(
 		validateTaskflow({ name: "x", phases: [{ id: "p", type: "agent", task: "t", cwd: "./repo" }] }).ok,
